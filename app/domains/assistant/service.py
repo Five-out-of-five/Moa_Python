@@ -12,6 +12,7 @@ SSE 형식(docs/ai-server.md, Spring PythonAiServerAdapter.stream 이 읽는다)
 
 import json
 import logging
+import re
 from collections import Counter
 from collections.abc import AsyncIterator
 from datetime import date, datetime, timedelta, timezone
@@ -59,7 +60,11 @@ _SYSTEM = (
     "- 개수: 제목 옆 '총 N장/건'과 유형별 개수를 그대로 쓴다.\n"
     "- 질문이 영어여도 답은 항상 한국어로 쓴다. 답은 짧고 읽기 쉬운 Markdown 으로 쓴다. "
     "영어 상태값, card_id·task_id·vote_id 같은 내부 표기와 번호는 본문에 쓰지 않고 카드·업무 제목으로 가리킨다.\n"
-    "- 답에 실제로 쓴 카드·업무·투표만 답변 맨 끝 줄에 [[card:ID]] [[task:ID]] [[vote:ID]] 형식으로 붙인다.\n"
+    "- 답에 실제로 쓴 카드·업무·투표만 답변 맨 끝 줄에 [[card:ID]] [[task:ID]] [[vote:ID]] 형식으로 붙인다. "
+    "기분·개수·인사·방 데이터 밖 안내처럼 카드·업무·투표 내용을 쓰지 않은 답에는 아무것도 붙이지 않는다. "
+    "방의 카드를 한꺼번에 다 붙이지 않는다.\n"
+    "- 방 데이터로 답했으면 '이 방의 카드·업무·투표·기분 데이터로만 답할 수 있어요' 안내와 "
+    "질문 예시를 덧붙이지 않는다.\n"
     + DATA_RULE
 )
 
@@ -129,15 +134,57 @@ def _context_text(context: AssistantContext) -> str:
     return "\n\n".join(parts)
 
 
-def build_references(cited: dict[str, list[int]], context: AssistantContext) -> dict:
-    """AI 가 표시한 ID 중 실제 방 데이터에 있는 것만 남긴다. 지어낸 ID 는 버린다."""
+# 근거는 답변이 실제로 다룬 항목만 남긴다. 모델이 가끔 기분만 말한 답에도 방의 카드를 통째로 붙인다
+# (2026-11-29 운영 재현: 같은 질문 10번 중 1번 카드 11장 전부). 제목의 핵심 단어가 답변에 하나도 없으면 뺀다.
+_WORD = re.compile(r"[0-9A-Za-z가-힣]+")
+_PARTICLES = ("으로", "에서", "에게", "부터", "까지", "처럼", "보다", "하고", "이랑",
+              "은", "는", "이", "가", "을", "를", "에", "의", "로", "와", "과", "도", "만", "랑")
+# 너무 흔해서 아무 답에나 나오는 말. 핵심 단어로 치지 않는다.
+_GENERIC = {
+    "업무", "진행", "위한", "통한", "방안", "도입", "병행", "하기", "하자", "보기", "만들기",
+    "수정", "채택", "카드", "의견",
+}
+
+
+def _keywords(title: str) -> set[str]:
+    words = set()
+    for word in _WORD.findall(title):
+        # 조사가 겹친 경우("노션에만")도 떼어 낸다.
+        stripped = True
+        while stripped:
+            stripped = False
+            for particle in _PARTICLES:
+                if word.endswith(particle) and len(word) - len(particle) >= 2:
+                    word = word[: -len(particle)]
+                    stripped = True
+                    break
+        # 숫자가 섞인 말("1명", "3회")은 기분·개수 답에도 흔히 나와서 근거 판단에 쓰지 않는다.
+        if len(word) >= 2 and not any(ch.isdigit() for ch in word) and word not in _GENERIC:
+            words.add(word)
+    return words
+
+
+def _mentioned(title: str, answer: str) -> bool:
+    words = _keywords(title)
+    if not words:
+        return title.strip() in answer
+    # 단어 첫머리에서만 인정한다(뒤에 조사는 붙어도 됨). "요일" 이 "금요일" 안에 걸리지 않게.
+    return any(re.search(rf"(?<![0-9A-Za-z가-힣]){re.escape(word)}", answer) for word in words)
+
+
+def build_references(cited: dict[str, list[int]], context: AssistantContext, answer: str | None = None) -> dict:
+    """AI 가 표시한 ID 중 실제 방 데이터에 있고, 답변(answer)이 실제로 언급한 것만 남긴다. 지어낸 ID 는 버린다."""
     titles = {
         "card": {c.id: c.title for c in context.cards},
         "task": {t.id: t.title for t in context.tasks},
         "vote": {v.id: v.title for v in context.votes},
     }
     return {
-        f"{kind}s": [{"id": i, "title": titles[kind][i]} for i in cited[kind] if i in titles[kind]]
+        f"{kind}s": [
+            {"id": i, "title": titles[kind][i]}
+            for i in cited[kind]
+            if i in titles[kind] and (answer is None or _mentioned(titles[kind][i], answer))
+        ]
         for kind in ("card", "task", "vote")
     }
 
@@ -154,10 +201,12 @@ async def open_answer(gemini: GeminiClient, request: AssistantRequest) -> AsyncI
 
 async def sse_events(pieces: AsyncIterator[str], request: AssistantRequest) -> AsyncIterator[str]:
     citations = CitationFilter()
+    answer: list[str] = []
     try:
         async for piece in pieces:
             text = citations.feed(piece)
             if text:
+                answer.append(text)
                 yield _event({"delta": text})
     except Exception:
         # 다시 던져 연결을 비정상 종료시킨다. 정상 종료로 보이면 Spring 이 잘린 답을 COMPLETED 로 저장한다.
@@ -165,5 +214,6 @@ async def sse_events(pieces: AsyncIterator[str], request: AssistantRequest) -> A
         raise
     rest = citations.flush()
     if rest:
+        answer.append(rest)
         yield _event({"delta": rest})
-    yield _event({"references": build_references(citations.cited, request.context)})
+    yield _event({"references": build_references(citations.cited, request.context, "".join(answer))})
