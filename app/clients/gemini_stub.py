@@ -125,10 +125,12 @@ class _StubModels:
         await self._pause()
         self._maybe_fail()
         prompt = str(contents)
-        # 근거 표시 흐름도 확인할 수 있게, 프롬프트의 첫 카드를 근거로 붙인다.
-        card = re.search(r"card_id=(\d+)", prompt)
+        # 근거 표시 흐름도 확인할 수 있게, 프롬프트의 첫 카드를 근거로 붙인다. 근거는 답변이 언급한 카드만
+        # 남기므로(assistant.service) 답변에도 그 카드 제목을 넣는다.
+        card = re.search(r"card_id=(\d+) \[[^\]]*\] ([^:\n(]+)", prompt)
         pieces = ["[더미] 이번 회차 ", "내용을 정리한 ", "가짜 답변입니다."]
         if card:
+            pieces.insert(1, f"'{card.group(2).strip()}' ")
             pieces.append(f"\n[[card:{card.group(1)}]]")
 
         async def _gen():
